@@ -4,6 +4,8 @@
 package com.rosan.installer.ui.page.coui.installer
 
 import android.annotation.SuppressLint
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -67,6 +69,8 @@ import com.rosan.installer.domain.settings.model.config.ConfigModel
 import com.rosan.installer.domain.settings.model.config.isPrivileged
 import com.rosan.installer.domain.device.provider.DeviceCapabilityProvider
 import com.rosan.installer.domain.privileged.usecase.OpenAppUseCase
+import com.rosan.installer.domain.privileged.usecase.OpenLSPosedUseCase
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import com.rosan.installer.domain.engine.model.packageinfo.PackageAnalysisResult
 import com.rosan.installer.domain.engine.model.packageinfo.AppEntity
@@ -268,6 +272,26 @@ fun CouiInstallerPage(
             colors = CouiDialogDefaults.primaryActionColors(accent),
         )
     }
+    // actionRows → Dialog 完整按钮排布：首行首个 = Primary 主题色，其余普通；
+    // spec.secondary（「完成」等）也补为独立行，避免 actionRows 重载丢按钮
+    val dialogActionRows = spec.actionRows.takeIf { it.isNotEmpty() }?.mapIndexed { rIdx, row ->
+        row.mapIndexed { cIdx, (text, action) ->
+            if (rIdx == 0 && cIdx == 0) {
+                CouiDialogAction(
+                    text = text,
+                    onClick = action,
+                    style = CouiDialogActionStyle.Primary,
+                    colors = CouiDialogDefaults.primaryActionColors(accent),
+                )
+            } else {
+                CouiDialogAction(text = text, onClick = action)
+            }
+        }
+    }?.toMutableList()?.apply {
+        spec.secondary.forEach { (text, action) ->
+            add(listOf(CouiDialogAction(text = text, onClick = action)))
+        }
+    }
     val actionSecondary = if (spec.actionRows.size > 1) {
         spec.actionRows.last().firstOrNull()?.let { (text, action) ->
             CouiDialogAction(text = text, onClick = action)
@@ -405,6 +429,23 @@ fun CouiInstallerPage(
                         }
                     }
                 }
+            },
+        )
+    } else if (spec.actionRows.isNotEmpty()) {
+        // 自定义排布（安装成功页等）：完整呈现 actionRows，避免多按钮被 confirm/dismiss 映射吞掉
+        com.itos.coui.dialog.Dialog(
+            onDismissRequest = onDismiss,
+            actionRows = dialogActionRows ?: emptyList(),
+            dark = dark,
+            title = spec.title,
+            message = spec.message,
+            placement = CouiDialogPlacement.Bottom,
+            // 页面根层已有真实背景采样源：启用官方材质（Kawase 模糊 + 轮廓光）
+            material = dialogMaterial,
+            backdrop = if (useMaterial) pageBackdrop else null,
+            colors = surfaceColors,
+            content = {
+                InstallBody(withTempSettings = true)
             },
         )
     } else {
@@ -575,6 +616,12 @@ private fun buildCouiDialogSpec(
             val capabilityProvider: DeviceCapabilityProvider = org.koin.compose.koinInject()
             val launchIntent = appInfo.packageName.takeIf { it.isNotBlank() }
                 ?.let { context.packageManager.getLaunchIntentForPackage(it) }
+            // 上游同款：引擎解析时已判定 AppEntity.isXposedModule（xposed 元数据）
+            val config = viewModel.uiState.value.config
+            val primaryEntity = appInfo.primaryEntity
+            val isXposedModule = primaryEntity is AppEntity.BaseEntity && primaryEntity.isXposedModule
+            val hasPrivilege = config.isPrivileged(capabilityProvider)
+            val openLSPosedUseCase: OpenLSPosedUseCase = org.koin.compose.koinInject()
             CouiDialogSpec(
                 title = stringResource(R.string.installer_install_success),
                 showAppInfo = true,
@@ -595,13 +642,41 @@ private fun buildCouiDialogSpec(
                             ),
                         )
                     }
+                    if (isXposedModule && hasPrivilege) {
+                        add(
+                            listOf(
+                                stringResource(R.string.open_lsposed) to {
+                                    viewModel.dispatch(InstallerViewAction.PrepareClose)
+                                    scope.launch(Dispatchers.IO) {
+                                        openLSPosedUseCase(config)
+                                        // 秘码广播只拉起管理器主页；2.2.2 fork 的导航在
+                                        // 栈为空时忽略 intent（e83.isEmpty 短路），
+                                        // 且 PrepareClose 后 Activity context 已失效——
+                                        // 必须用 applicationContext，并等管理器前台后重试深链
+                                        val appCtx = context.applicationContext
+                                        val deepLink = Intent(
+                                            Intent.ACTION_VIEW,
+                                            Uri.parse("module://${appInfo.packageName}:0"),
+                                        )
+                                            .setClassName(
+                                                "org.lsposed.manager",
+                                                "org.lsposed.manager.ui.activity.MainActivity",
+                                            )
+                                            .addCategory(Intent.CATEGORY_BROWSABLE)
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        kotlinx.coroutines.delay(2000)
+                                        repeat(2) {
+                                            runCatching { appCtx.startActivity(deepLink) }
+                                            kotlinx.coroutines.delay(1200)
+                                        }
+                                    }
+                                },
+                            ),
+                        )
+                    }
                 },
-                // 没有启动入口（无界面/纯模块）时，主按钮就是「完成」
-                secondary = if (launchIntent == null) {
-                    listOf(stringResource(R.string.finish) to close)
-                } else {
-                    emptyList()
-                },
+                // dialog 由 dialogActionRows 渲染，「完成」无条件存在
+                secondary = listOf(stringResource(R.string.finish) to close),
             )
         }
 
